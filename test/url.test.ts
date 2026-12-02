@@ -51,6 +51,7 @@ test('buildArgs 内的 URL 已被重写（集成点）', async () => {
   const { getCaps } = await import('../src/lib/hw-accel');
   const caps = await getCaps();
   const probeResult = {
+    kind: 'video' as const, hasCover: false,
     duration: 1, width: 320, height: 240, codec: 'hevc', pixFmt: 'yuv420p10le',
     profile: 'Main 10', fps: 30, audio: null
   };

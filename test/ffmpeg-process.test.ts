@@ -192,3 +192,45 @@ test('软编 10bit 源：显式 -pix_fmt yuv420p（high10 原样输出浏览器�
 test('直通路径无 -vf（回归）', () => {
   assert.strictEqual(idx(buildArgs('u', 0, copyStrat), '-vf'), -1);
 });
+
+// ===== 音频会话参数分支 =====
+
+const audioCopy: Strategy = { label: 'copy', video: 'none', encoder: null, hwDecode: null, decoder: null, audio: 'copy' };
+const audioCopyFlac: Strategy = { ...audioCopy, strictExperimental: true };
+const audioSw: Strategy = { label: 'sw', video: 'none', encoder: null, hwDecode: null, decoder: null, audio: 'aac', audioBitrate: 192, ar: null, audioLayout: null, scale: null };
+
+test('音频 copy(mp3)：-map 0:a:0 显式映射，无视频参数，frag_duration 分片', () => {
+  const a = buildArgs('u', 0, audioCopy);
+  assert.ok(idx(a, '-map') !== -1 && a[idx(a, '-map') + 1] === '0:a:0');
+  assert.ok(idx(a, '-c:a') !== -1 && a[idx(a, '-c:a') + 1] === 'copy');
+  assert.strictEqual(idx(a, '-vn'), -1, '显式映射已排除封面流，无需 -vn');
+  assert.strictEqual(idx(a, '-c:v'), -1);
+  assert.strictEqual(idx(a, '-b:a'), -1);
+  const mIdx = idx(a, '-movflags');
+  assert.strictEqual(a[mIdx + 1], 'empty_moov+default_base_moof');
+  assert.ok(idx(a, '-frag_duration') !== -1 && a[idx(a, '-frag_duration') + 1] === '1000000');
+  assert.strictEqual(idx(a, 'frag_keyframe'), -1);
+});
+
+test('音频 copy(flac) 追加 -strict -2，mp3 不带', () => {
+  const flac = buildArgs('u', 0, audioCopyFlac);
+  const sIdx = idx(flac, '-strict');
+  assert.ok(sIdx !== -1 && flac[sIdx + 1] === '-2');
+  assert.strictEqual(idx(buildArgs('u', 0, audioCopy), '-strict'), -1);
+});
+
+test('音频转码(pcm)：-c:a aac -b:a 192k，无视频参数', () => {
+  const a = buildArgs('u', 0, audioSw);
+  assert.ok(idx(a, '-c:a') !== -1 && a[idx(a, '-c:a') + 1] === 'aac');
+  assert.ok(idx(a, '-b:a') !== -1 && a[idx(a, '-b:a') + 1] === '192k');
+  assert.strictEqual(idx(a, '-c:v'), -1);
+  assert.strictEqual(idx(a, '-vf'), -1);
+  assert.strictEqual(idx(a, '-ar'), -1, 'ar 为 null 时不写采样率');
+});
+
+test('音频转码 96k clamp 与 5.1 布局', () => {
+  const withAr = buildArgs('u', 0, { ...audioSw, ar: 96000 });
+  assert.ok(idx(withAr, '-ar') !== -1 && withAr[idx(withAr, '-ar') + 1] === '96000');
+  const layout = buildArgs('u', 0, { ...audioSw, audioLayout: '5.1' });
+  assert.ok(idx(layout, '-af') !== -1 && layout[idx(layout, '-af') + 1] === 'aformat=channel_layouts=5.1');
+});

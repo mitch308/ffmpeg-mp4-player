@@ -9,7 +9,12 @@
 <body>
   <div class="container">
     <h1>FFmpeg Player</h1>
-    <p class="hint">输入视频文件 URL，播放器以 iframe 嵌入方式加载（player.html?url=…）</p>
+    <p class="hint">输入媒体文件 URL，播放器以 iframe 嵌入方式加载（视频 player.html?url=… / 音频 audio.html?src=…）</p>
+
+    <div class="media-type">
+      <label><input type="radio" name="mediaType" value="video" checked /> 视频</label>
+      <label><input type="radio" name="mediaType" value="audio" /> 音频</label>
+    </div>
 
     <div class="url-bar">
       <input

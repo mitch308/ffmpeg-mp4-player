@@ -1,0 +1,701 @@
+/* src/client/audio.css — 音频播放页:复刻 etsme-h5 MusicDetail(preview 模式)视觉。
+   类名与数值对齐原组件(MusicDetail.vue / RotateCd.vue / Player.vue / SliderBar.vue),
+   tailwind 工具类已展开为具体 CSS;主题 token 取自 media styles/theme.css(variables.css)。
+   歌词(MusicLyric)不在本次范围,lyric-box 保留占位高度维持布局。 */
+
+:root {
+  /* theme.css(浅色,节选本页用到的 token) */
+  --card: oklch(1 0 0);
+  --foreground: oklch(0.141 0.005 285.823);
+  --primary: oklch(0.488 0.243 264.376);
+  --primary-foreground: oklch(0.97 0.014 254.604);
+  --cover-shadow:
+    0 1px 1px rgba(0, 0, 0, 0.01), 0 2px 2px rgba(0, 0, 0, 0.01), 0 4px 4px rgba(0, 0, 0, 0.02),
+    0 8px 8px rgba(0, 0, 0, 0.03), 0 14px 14px rgba(0, 0, 0, 0.03);
+  --cover-shadow-inset: inset 0 0 0 1px hsla(0, 0%, 50%, 0.1);
+  --cover-placeholder-background: linear-gradient(180deg, #f1f4fb 0%, #cbd8f6 100%);
+  --cover-placeholder-icon: #6673e8;
+  /* variables.css */
+  --footer-height: 80px;
+  --detail-header-height: 80px;
+}
+
+@media (min-width: 1920px) {
+  :root {
+    --footer-height: 130px;
+  }
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: var(--foreground);
+}
+
+.audio-player {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+}
+
+.audio-video {
+  display: none;
+}
+
+/* ===== 全屏背景画布(MusicDetail fillBackground) ===== */
+
+.background {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 999;
+  width: 100%;
+  height: 100%;
+}
+
+/* ===== MusicDetail ===== */
+
+.music-detail-wrapper {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  isolation: isolate; /* 原组件:内部高 z-index 关在本页内 */
+}
+
+.music-detail {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1000;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 20px;
+  height: var(--detail-header-height);
+}
+
+.detail-content {
+  height: calc(100vh - var(--detail-header-height) - var(--footer-height));
+  box-sizing: border-box;
+}
+
+.detail-content-inner {
+  display: flex;
+  gap: 68px;
+  height: 100%;
+}
+
+.cd-box {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+/* 有歌曲信息时 CD 靠右(原组件 justify-end),无信息居中 */
+.cd-box.has-info {
+  justify-content: flex-end;
+}
+
+.detail-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-right: 5vw;
+}
+
+.detail-info-header {
+  position: relative;
+  user-select: none;
+}
+
+.info-title {
+  display: inline-block;
+  font-size: 30px;
+  line-height: 36px;
+  font-weight: 700;
+  word-break: break-all;
+}
+
+.info-meta {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 20px;
+  row-gap: 4px;
+}
+
+.info-meta-item {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 20px;
+  opacity: 0.5;
+}
+
+.lyric-box {
+  display: flex;
+  height: calc(100vh - 68px - 77px - 64px);
+  overflow: hidden;
+}
+
+/* 歌词滚动区(MusicLyric 复刻):上下渐隐遮罩 + 隐藏滚动条。
+   position:relative 使歌词行的 offsetTop 以本容器为基准——自动滚动居中依赖它 */
+.lyric-scroll {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to bottom, transparent 0%, white 50%, white 50%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, white 50%, white 50%, transparent 100%);
+}
+
+.lyric-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.lyric-gap {
+  /* 半个可视高度 - 半行高:首行/末行都能精确滚动到容器垂直居中 */
+  height: calc(50% - 21px);
+}
+
+.lyric-item p {
+  margin: 0;
+  line-height: 42px;
+  color: var(--foreground);
+  opacity: 0.5;
+  font-size: 1.5vw;
+  transition: opacity 0.3s, font-size 0.3s;
+}
+
+.lyric-item.is-current p {
+  opacity: 1;
+  font-weight: bold;
+  font-size: 1.8vw;
+}
+
+.lyric-empty {
+  opacity: 0.4;
+  padding-top: 40%;
+  text-align: center;
+}
+
+@media (min-width: 1920px) {
+  .lyric-item p {
+    line-height: 3.6vw;
+  }
+}
+
+/* ≥1920px(原组件断点) */
+@media (min-width: 1920px) {
+  .detail-content-inner {
+    gap: 10vw;
+  }
+
+  .info-title {
+    font-size: 3.2vw;
+  }
+
+  .info-meta-item {
+    font-size: 1.2vw;
+  }
+}
+
+/* ===== RotateCd ===== */
+
+.rc-wrap {
+  user-select: none;
+  position: relative;
+}
+
+.rc-player-bar-box {
+  position: absolute;
+  z-index: 999;
+}
+
+.rc-player-bar-box img {
+  position: absolute;
+  z-index: 2;
+  transition: transform 300ms linear;
+}
+
+.rc-bar-support {
+  position: absolute;
+  background: rgba(0, 0, 0, 0.25);
+  border-radius: 50%;
+}
+
+.rc-cd {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  backdrop-filter: blur(10px);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.rc-black-center {
+  position: relative;
+  border-radius: 50%;
+  background: #000;
+  transition: transform 1s linear;
+  box-shadow: 0 0 2px 2px rgb(35, 36, 38);
+}
+
+/* 唱片纹路(原 ::before) */
+.rc-black-center::before {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: repeating-radial-gradient(circle, darkkhaki, darkkhaki, 1px, transparent 1px, transparent 5px);
+  border-radius: 50%;
+  opacity: 0.1;
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/* 高光(原 ::after) */
+.rc-black-center::after {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: conic-gradient(
+    transparent 0deg 10deg,
+    rgba(255, 255, 255, 0.2) 40deg 45deg,
+    transparent 75deg 190deg,
+    rgba(255, 255, 255, 0.2) 220deg 225deg,
+    transparent 255deg 360deg
+  );
+}
+
+.rc-circle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  margin: auto;
+  border-radius: 50%;
+  border: 1px solid #232426;
+}
+
+.rc-img-bg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  margin: auto;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  z-index: 6;
+}
+
+/* SmartCover(rounded-full):圆形裁切 + 原阴影 */
+.rc-cover {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 1 / 1;
+  box-shadow: var(--cover-shadow);
+  border-radius: 50%;
+  overflow: hidden;
+}
+
+/* 占位态:浅蓝渐变整面铺底 + 音符居中 40%(原 SmartCover error-placeholder) */
+.rc-cover.is-placeholder,
+.cover-thumb.is-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--cover-placeholder-background);
+}
+
+.rc-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  box-shadow: var(--cover-shadow-inset);
+  display: block;
+}
+
+.placeholder-icon {
+  width: 40%;
+  height: 40%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.placeholder-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+/* ===== Player.vue 底部播放条(preview 模式) ===== */
+
+.player {
+  position: relative;
+  height: var(--footer-height);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: var(--card);
+}
+
+/* 进度条容器(原组件 SlideBar absolute top:0 width:100vw):
+   显式全宽,避免绝对定位 shrink-to-fit 把百分比宽度塌缩成 0 */
+.progress-box {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  z-index: 10;
+}
+
+.player-main {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  padding: 6px 24px 0;
+  height: 100%;
+  gap: 8px;
+}
+
+.current-info {
+  user-select: none;
+  height: 100%;
+  width: 33.333%;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  min-width: 0;
+}
+
+.arrow {
+  width: 52px;
+  flex-shrink: 0;
+}
+
+/* SmartCover(rounded-md)缩略图 */
+.arrow .cover-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  box-shadow: var(--cover-shadow);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.arrow .cover-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+  box-shadow: var(--cover-shadow-inset);
+  display: block;
+}
+
+.text {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.text .title {
+  font-size: 16px;
+  line-height: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.text .sub-title {
+  font-size: 14px;
+  line-height: 20px;
+  opacity: 0.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.time {
+  padding-left: 12px;
+  opacity: 0.5;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  line-height: 1;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.controls {
+  height: 100%;
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 20px;
+  transition: width 0.3s;
+  width: 33.333%;
+}
+
+.play-button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 48px;
+  height: 48px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 20px;
+  cursor: pointer;
+  border-radius: 50%;
+  border: none;
+  padding: 0;
+}
+
+.play-button .icon {
+  display: flex;
+  width: 20px;
+  height: 20px;
+}
+
+.play-button .icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.actions {
+  height: 100%;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+  width: 33.333%;
+}
+
+.volume {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.action-icon {
+  cursor: pointer;
+  font-size: 24px;
+  display: flex;
+  width: 24px;
+  height: 24px;
+  color: var(--foreground);
+}
+
+.action-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+@media (min-width: 1920px) {
+  .arrow {
+    width: 100px;
+  }
+
+  .text {
+    gap: 12px;
+  }
+
+  .text .title {
+    font-size: 1vw;
+  }
+
+  .text .sub-title {
+    font-size: 0.8vw;
+  }
+
+  .time {
+    font-size: 0.9vw;
+  }
+
+  .player-main {
+    padding-left: 1vw;
+    padding-right: 1vw;
+  }
+
+  .controls {
+    gap: 30px;
+  }
+
+  .play-button {
+    width: 94px;
+    height: 94px;
+  }
+
+  .play-button .icon {
+    width: 40px;
+    height: 40px;
+  }
+
+  .player-main .action-icon {
+    padding: 24px;
+    height: 100%;
+    display: flex;
+    align-items: center;
+  }
+
+  .action-icon {
+    width: 40px;
+    height: 40px;
+  }
+
+  .actions {
+    gap: 40px;
+  }
+}
+
+/* ===== SlideBar 复刻 ===== */
+
+.sb-box {
+  padding: 4px 0;
+  user-select: none;
+  cursor: pointer;
+}
+
+.sb-slider {
+  position: relative;
+  background: #d1d5db; /* tailwind gray-300 */
+  border-radius: 6px;
+}
+
+/* 原组件:仅缩放两条轨道值条(hover/拖动加宽),不缩放容器——容器缩放会把圆点拉变形 */
+.sb-box:hover .sb-loading-value,
+.sb-slider.is-drag .sb-loading-value {
+  transform: scaleY(1.5);
+}
+
+.sb-box:hover .sb-playing-value,
+.sb-slider.is-drag .sb-playing-value {
+  transform: scaleY(1.5);
+}
+
+.sb-loading-value {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  background: #9ca3af; /* gray-400 */
+  border-radius: 6px;
+  transition: transform 0.15s ease;
+}
+
+.sb-playing-value {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  background: var(--primary);
+  border-radius: 6px;
+  transition: transform 0.15s ease;
+}
+
+.sb-dot {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background-color: #fff;
+  border: 2px solid var(--primary);
+  box-sizing: border-box;
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+/* hover/拖动时圆点放大 1.3 倍(基础 transform 必须带上 translate,否则圆点飞出轨道) */
+.sb-box:hover .sb-dot,
+.sb-slider.is-drag .sb-dot {
+  transform: translate(-50%, -50%) scale(1.3);
+}
+
+/* ===== 加载 / 点击起播 / 错误(音频页必备兜底,非原组件内容) ===== */
+
+.audio-loader {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 4000;
+  width: 36px;
+  height: 36px;
+  margin: -18px 0 0 -18px;
+  border: 3px solid color-mix(in srgb, var(--primary) 25%, transparent);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: audio-spin 0.8s linear infinite;
+}
+
+@keyframes audio-spin {
+  to { transform: rotate(360deg); }
+}
+
+.hidden {
+  display: none !important;
+}
+
+.click-to-play {
+  position: absolute;
+  inset: 0;
+  z-index: 3999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+}
+
+.click-to-play .ctp-btn {
+  padding: 12px 28px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--primary) 40%, transparent);
+}
+
+.audio-error {
+  position: absolute;
+  inset: 0;
+  z-index: 4001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--card);
+  color: var(--foreground);
+  opacity: 0.6;
+  font-size: 14px;
+  padding: 24px;
+  text-align: center;
+}

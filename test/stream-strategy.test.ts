@@ -1,7 +1,8 @@
 // test/stream-strategy.test.ts — 格式自适应决策（纯函数）
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
-import { strategyChain } from '../src/lib/stream-strategy';
+import { strategyChain, AUDIO_COPY_CODECS } from '../src/lib/stream-strategy';
+import { availableQualities } from '../src/lib/quality';
 import type { Caps } from '../src/lib/hw-accel';
 import type { ProbeResult } from '../src/lib/ffprobe';
 
@@ -203,4 +204,82 @@ test('QSV 但源不可硬解（10bit）→ 软解帧在内存 → 普通 scale',
   const s = chain[0];
   assert.strictEqual(s.decoder, null);
   assert.strictEqual(s.scale!.vf, 'scale=1920:1080');
+});
+
+// ===== 音频策略链 =====
+
+const audioProbe = (codec: string, sampleRate = 44100, channels = 2): ProbeResult => ({
+  kind: 'audio',
+  duration: 180, width: 0, height: 0,
+  codec, pixFmt: '', profile: '', fps: 0,
+  audio: { codec, channels, sampleRate },
+  hasCover: false
+});
+
+test('音频 mp3 源 → copy(remux) 优先，sw-aac 兜底', () => {
+  const chain = strategyChain(audioProbe('mp3'), SW);
+  assert.strictEqual(chain.length, 2);
+  assert.strictEqual(chain[0].label, 'copy');
+  assert.strictEqual(chain[0].video, 'none');
+  assert.strictEqual(chain[0].audio, 'copy');
+  assert.strictEqual(chain[0].encoder, null);
+  assert.strictEqual(chain[0].hwDecode, null);
+  assert.strictEqual(chain[1].label, 'sw');
+  assert.strictEqual(chain[1].video, 'none');
+  assert.strictEqual(chain[1].audio, 'aac');
+  assert.strictEqual(chain[1].audioBitrate, 192);
+  assert.strictEqual(chain[1].encoder, null);
+});
+
+test('音频 flac copy 携带 strictExperimental，aac 源不带', () => {
+  const flacCopy = strategyChain(audioProbe('flac'), SW)[0];
+  assert.strictEqual(flacCopy.strictExperimental, true);
+  const aacCopy = strategyChain(audioProbe('aac'), SW)[0];
+  assert.ok(!aacCopy.strictExperimental, 'aac copy 无需 -strict');
+});
+
+test('音频白名单外源(pcm) → 仅 sw-aac 单步', () => {
+  const chain = strategyChain(audioProbe('pcm_s16le'), SW);
+  assert.strictEqual(chain.length, 1);
+  assert.strictEqual(chain[0].label, 'sw');
+  assert.strictEqual(chain[0].video, 'none', '音频策略不携带视频轨');
+  assert.strictEqual(chain[0].audio, 'aac');
+});
+
+test('audioCopyCodecs 协商交集生效', () => {
+  // 白名单导出形状（路由过滤消费）
+  assert.deepStrictEqual([...AUDIO_COPY_CODECS], ['aac', 'mp3', 'flac', 'opus']);
+  // 浏览器只上报支持 aac：mp3 源跳过 copy
+  const narrow = strategyChain(audioProbe('mp3'), SW, { audioCopyCodecs: ['aac'] });
+  assert.strictEqual(narrow.length, 1);
+  assert.strictEqual(narrow[0].audio, 'aac');
+  // 全量上报：copy 保留
+  const full = strategyChain(audioProbe('mp3'), SW, { audioCopyCodecs: ['aac', 'mp3', 'flac', 'opus'] });
+  assert.strictEqual(full.length, 2);
+  assert.strictEqual(full[0].label, 'copy');
+});
+
+test('音频转码采样率 clamp：>96kHz 才写 ar', () => {
+  assert.strictEqual(strategyChain(audioProbe('pcm_s16le', 44100), SW)[0].ar, null);
+  assert.strictEqual(strategyChain(audioProbe('pcm_s16le', 96000), SW)[0].ar, null);
+  assert.strictEqual(strategyChain(audioProbe('pcm_s16le', 192000), SW)[0].ar, 96000);
+});
+
+test('音频多声道转码策略强制标准布局', () => {
+  const stereo = strategyChain(audioProbe('wma', 44100, 2), SW)[0];
+  assert.strictEqual(stereo.audioLayout, null);
+  const surround = strategyChain(audioProbe('wma', 44100, 6), SW)[0];
+  assert.strictEqual(surround.audioLayout, '5.1');
+  assert.strictEqual(surround.video, 'none');
+});
+
+test('音频 mode=sw 显式跳过 copy（与视频语义一致）', () => {
+  const chain = strategyChain(audioProbe('mp3'), SW, { mode: 'sw' });
+  assert.strictEqual(chain.length, 1);
+  assert.strictEqual(chain[0].video, 'none');
+  assert.strictEqual(chain[0].audio, 'aac');
+});
+
+test('音频源 availableQualities 恒仅 origin（height=0 自然过滤）', () => {
+  assert.deepStrictEqual(availableQualities(audioProbe('mp3')), ['origin']);
 });

@@ -16,6 +16,9 @@ import {
 import { parseQuality, parseMode, availableQualities } from './lib/quality';
 import { getCaps } from './lib/hw-accel';
 import { log, type LogLevel } from './lib/logger';
+import { AUDIO_COPY_CODECS } from './lib/stream-strategy';
+import { probeAudioMetadata } from './lib/ffprobe';
+import { getCoverArt } from './lib/cover-art';
 import { DEFAULT_READ_HIGH_WATER_SEC, DEFAULT_READ_LOW_WATER_SEC } from './config';
 
 // 兼容两种运行位置：src/server.ts（vitest）→ 仓库根/public；dist/index.mjs|index.cjs → 包根/public
@@ -58,17 +61,26 @@ export function createApp(options: {
   // 创建会话
   app.post('/api/sessions', async (req, res) => {
     try {
-      const { url, quality, mode } = req.body ?? {};
+      const { url, quality, mode, audioCopyCodecs } = req.body ?? {};
       if (!url) {
         return res.status(400).json({ error: 'url is required' });
       }
+      // 音频编码能力协商：非数组 400；数组值过滤到内置白名单交集（未知值忽略不报错）
+      if (audioCopyCodecs !== undefined && !Array.isArray(audioCopyCodecs)) {
+        return res.status(400).json({ error: 'audioCopyCodecs 需为字符串数组' });
+      }
+      const negotiated = Array.isArray(audioCopyCodecs)
+        ? (audioCopyCodecs as unknown[]).filter(
+            (c): c is string => typeof c === 'string' && (AUDIO_COPY_CODECS as readonly string[]).includes(c)
+          )
+        : undefined;
       // 画质档/解码模式：非法值 400；合法值持久化到会话（后续流请求沿用）
       const q = parseQuality(quality ?? 'origin');
       const m = parseMode(mode ?? 'auto');
       if (!q) return res.status(400).json({ error: `invalid quality: ${quality}` });
       if (!m) return res.status(400).json({ error: `invalid mode: ${mode}` });
 
-      const session = await createSession(url, { quality: q, mode: m });
+      const session = await createSession(url, { quality: q, mode: m, audioCopyCodecs: negotiated });
       // 画质档必须在源可用范围内（不放大）；不可用时立即销毁会话，不留副作用
       if (!availableQualities(session.probeResult).includes(q)) {
         destroySession(session.id);
@@ -76,17 +88,43 @@ export function createApp(options: {
           error: `quality ${q} 不可用（源 ${session.probeResult.width}x${session.probeResult.height}）`
         });
       }
+      const strategy = currentStrategy(session);
+      const caps = await hwCapsPromise;
+      if (session.probeResult.kind === 'audio') {
+        const srcCodec = session.probeResult.audio?.codec ?? 'unknown';
+        log.info(
+          `session:${session.id}`,
+          `创建（音频） url=${url} strategy=${strategy.label} codec=${srcCodec}` +
+          ` negotiated=${negotiated ? negotiated.join(',') : '全部'} quality=${q} mode=${m}`
+        );
+        return res.json({
+          sessionId: session.id,
+          kind: 'audio',
+          duration: session.probeResult.duration,
+          // 音频会话 codec 即源音频编码名
+          codec: srcCodec,
+          audioCodec: srcCodec,
+          sampleRate: session.probeResult.audio?.sampleRate ?? 0,
+          channels: session.probeResult.audio?.channels ?? 0,
+          // copy 时前端拿到的就是源编码；转码后恒为 aac
+          outputAudioCodec: strategy.audio === 'copy' ? srcCodec : 'aac',
+          streamMode: strategy.label,                       // copy | sw
+          qualities: availableQualities(session.probeResult),
+          hwAvailable: caps.encoder !== 'libx264',
+          requestedQuality: q,
+          requestedMode: m
+        });
+      }
       log.info(
         `session:${session.id}`,
-        `创建 url=${url} strategy=${currentStrategy(session).label}` +
+        `创建 url=${url} strategy=${strategy.label}` +
         ` codec=${session.probeResult.codec}/${session.probeResult.pixFmt}` +
         ` quality=${q} mode=${m}`
       );
 
-      const strategy = currentStrategy(session);
-      const caps = await hwCapsPromise;
       res.json({
         sessionId: session.id,
+        kind: 'video',
         duration: session.probeResult.duration,
         width: session.probeResult.width,
         height: session.probeResult.height,
@@ -136,7 +174,13 @@ export function createApp(options: {
 
     // 设置 CORS 头
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Content-Type', 'video/mp4');
+    // 音频会话的头推迟到首字节：copy 可能在零字节时降级，头必须反映实际生效的策略输出；
+    // 视频会话保持今天的同步行为（Content-Type 立即设置，不加新头）
+    const isAudio = session.probeResult.kind === 'audio';
+    let audioHeadersSent = false;
+    if (!isAudio) {
+      res.setHeader('Content-Type', 'video/mp4');
+    }
 
     let isClientConnected = true;
 
@@ -144,6 +188,15 @@ export function createApp(options: {
       session,
       startTime,
       (chunk) => {
+        if (isAudio && !audioHeadersSent) {
+          audioHeadersSent = true;
+          res.setHeader('Content-Type', 'audio/mp4');
+          // 首字节时策略已定（降级只发生在零字节前），按实际输出编码下发
+          const outCodec = currentStrategy(session).audio === 'copy'
+            ? session.probeResult.audio?.codec ?? 'unknown'
+            : 'aac';
+          res.setHeader('X-Fmp4-Output-Codec', outCodec);
+        }
         if (isClientConnected) {
           res.write(chunk);
         }
@@ -151,6 +204,15 @@ export function createApp(options: {
       (err) => {
         log.error(`session:${session.id}`, `流错误: ${err.message}`);
         if (isClientConnected && !res.writableEnded) {
+          // 音频且尚未下发任何头:错误发生在首字节前(全策略零字节失败)。
+          // 必须以 502 暴露——200 空体会让前端建成 MediaSource 后 reader 直接 done,
+          // canplay/onError 都不触发,表现为无声卡死且无任何报错。502 走前端恢复链
+          // (!resp.ok → handleStreamFailure → 重试/重建 → 终态错误)。
+          // 视频会话保持今天的行为(res.end 空响应,逐字节不变)。
+          if (isAudio && !audioHeadersSent) {
+            res.status(502).json({ error: '音频流启动失败: ' + err.message });
+            return;
+          }
           res.end();
         }
       },
@@ -189,6 +251,48 @@ export function createApp(options: {
       readHighWaterSec: options.playerConfig?.readHighWaterSec ?? DEFAULT_READ_HIGH_WATER_SEC,
       readLowWaterSec: options.playerConfig?.readLowWaterSec ?? DEFAULT_READ_LOW_WATER_SEC
     });
+  });
+
+  // 音频元数据：标题/艺人/专辑/时长/封面存在性（一次性 ffprobe，不建会话）
+  app.get('/api/audio/metadata', async (req, res) => {
+    const src = String(req.query.src ?? '');
+    if (!src) {
+      return res.status(400).json({ error: 'src is required' });
+    }
+    try {
+      const meta = await probeAudioMetadata(src);
+      res.json({
+        title: meta.title,
+        artist: meta.artist,
+        album: meta.album,
+        durationSec: meta.durationSec,
+        hasCover: meta.hasCover,
+        lyrics: meta.lyrics
+      });
+    } catch (err) {
+      log.warn('audio', `元数据提取失败 src=${src}: ${(err as Error).message}`);
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // 音频内嵌封面：统一转 jpeg 下发（无封面 404）
+  app.get('/api/audio/cover', async (req, res) => {
+    const src = String(req.query.src ?? '');
+    if (!src) {
+      return res.status(400).json({ error: 'src is required' });
+    }
+    try {
+      const buf = await getCoverArt(src);
+      if (!buf) {
+        return res.status(404).json({ error: '源不包含内嵌封面' });
+      }
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buf);
+    } catch (err) {
+      log.warn('audio', `封面提取失败 src=${src}: ${(err as Error).message}`);
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   // 健康检查

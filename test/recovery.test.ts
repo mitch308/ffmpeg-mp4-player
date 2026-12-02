@@ -11,11 +11,12 @@ describe('流恢复退避', () => {
     expect(recoveryDelayMs(10)).toBe(8000);
   });
 
-  test('恢复窗口覆盖服务重启耗时（约 47s：1+2+4+8×5）', () => {
+  test('恢复窗口收窄至约 3s（1+2,RECOVERY_LIMIT=3:最多 2 次恢复动作）', () => {
     let total = 0;
     for (let i = 1; i <= RECOVERY_LIMIT; i++) total += recoveryDelayMs(i);
-    expect(total).toBeGreaterThanOrEqual(30000);
-    expect(total).toBeLessThan(60000);
+    expect(total).toBeGreaterThanOrEqual(2000);
+    expect(total).toBeLessThan(10000);
+    expect(RECOVERY_LIMIT).toBe(3);
   });
 
   test('重建阈值小于恢复上限：先重连后重建', () => {

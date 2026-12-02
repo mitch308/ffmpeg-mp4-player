@@ -25,6 +25,7 @@
 
 - `src/lib/stream-strategy.ts` 和 `ffmpeg-process.ts` 里的 `buildArgs` 是纯函数——新的决策逻辑放在这里，便于单测。
 - 每个会话的策略链：copy（remux 直通）→ hw（硬编）→ sw（软编），只在策略**尚未输出任何字节**时失败才降级（把两份 fMP4 混进同一响应流会损坏数据）。
+- 音频会话（`probeResult.kind === 'audio'`）与视频共用同一套会话/流/seek/恢复机制与生命周期事件，策略链为 copy（白名单 `aac/mp3/flac/opus` 只 remux，客户端可经 `audioCopyCodecs` 协商收窄）→ sw-aac 192k（白名单外转码，多声道强制标准布局，>96kHz clamp 96k）；前端 `/audio.html` 按流响应头 `X-Fmp4-Output-Codec` 建 SourceBuffer（防 copy 降级后 mime 失配）。
 - 输出不变式：视频恒为 H.264；音频为 AAC（拷贝或转码）或不存在。源必须是 H.264 8bit yuv420p 才有直通资格。
 - 硬件编码采用「混合」管线（`-hwaccel` 硬解提示 + 硬件编码器）；全 GPU 帧驻留方案已实测并被有意放弃（见 `src/lib/hw-accel.ts` 注释）。
 - 构建：三个 vite 配置（主库/child/bin）均设 `copyPublicDir: false`——`public/` 经 package `files` 直接发布，拷进 `dist/` 只会让包体积翻倍。
@@ -40,6 +41,8 @@
 - stdout 管道必须用 `pipe:1`（不能是 `-`），且要用 fMP4 的 movflags（`frag_keyframe+empty_moov+default_base_moof`）；普通 mp4 输出到管道会破坏 MSE。
 - 必须带 `-map_chapters -1`：MKV 章节表会被 mov muxer 写成 QuickTime 章节文本轨（`gmhd`+`tref chap`），Chrome MSE 的 fMP4 解析器拒绝含该轨的 init segment。
 - 环绕声源转 AAC 必须经 `aformat=channel_layouts=5.1/7.1` 强制标准布局：ffmpeg AAC 编码器对 `5.1(side)` 等布局会写出 `channelConfiguration=0`（声道信息放 PCE）的 ASC，Chrome MSE 拒绝。立体声/单声道源不需要。
+- 音频文件的**内嵌封面**在 ffprobe 输出里是 `codec_type === 'video'` 且 `disposition.attached_pic === 1` 的流（mp3/flac 均如此）：「取首个视频流」会把封面当视频流（探测错乱、转码把封面图当视频编进输出）。探测必须排除 attached_pic，音频输出必须 `-map 0:a:0` 显式映射（`-vn` 不够稳）。
+- 纯音频 fMP4 **不能用 `frag_keyframe`**：分片切点依赖视频关键帧，音频流要么逐 AAC 帧分片（moof 开销超载荷）要么不分片破坏流式性；必须显式 `-frag_duration 1000000`（1s）。同理封面提取命令不要带 `-ss`：mp3 的 attached_pic 包位于 ID3 附近 seek 边界，输入 seek 会随机丢帧。
 - 以上两类问题在浏览器端均只表现为 `CHUNK_DEMUXER_ERROR_APPEND_FAILED`（UI 上是泛泛的"播放错误"），服务端与 console 都无报错——遇到"播放失败但无日志"先用无头浏览器对 init segment 做最小 append 实验。
 - QSV 硬解必须用显式解码器（`-c:v hevc_qsv` 等，见 `src/lib/hw-accel.ts` 的 `decoderByCodec`），不要用 `-hwaccel qsv` 提示：提示路径 + 硬件编码器组合存在每帧表面泄漏（内存 ~48MB/s 增长，数分钟后 ffmpeg 无声崩溃，表现为播放中途断流且无任何日志）；显式解码器稳定且约 3-4x 实时。其他厂商（nvenc/amf）未经本机验证，暂保留 -hwaccel 提示。
 - 客户端 `pumpReader` 的水位线（45s 暂停 / 15s 恢复）不能删：转码速度远快于实时，若无水位线会撑爆 Chrome MSE 配额（4K 片约 117 秒 ≈ 150MB），之后 appendBuffer 连续 QuotaExceededError 走静默丢 chunk 分支，buffered 出现空洞、播放头撞洞永久卡死（表现为"播放到某处停止且无任何报错"）。

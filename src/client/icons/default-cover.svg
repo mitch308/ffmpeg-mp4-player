@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <!-- 默认唱片封面：固定配色（唱片底色场景，不随 currentColor 变色） -->
+  <defs>
+    <radialGradient id="disc-groove" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2b2f3a"/>
+      <stop offset="60%" stop-color="#232630"/>
+      <stop offset="100%" stop-color="#1a1d26"/>
+    </radialGradient>
+  </defs>
+  <circle cx="100" cy="100" r="100" fill="url(#disc-groove)"/>
+  <circle cx="100" cy="100" r="78" fill="none" stroke="#333846" stroke-width="1.5"/>
+  <circle cx="100" cy="100" r="60" fill="none" stroke="#333846" stroke-width="1.5"/>
+  <circle cx="100" cy="100" r="42" fill="none" stroke="#333846" stroke-width="1.5"/>
+  <circle cx="100" cy="100" r="30" fill="#6d7df2"/>
+  <path d="M92 88 L118 100 L92 112 Z" fill="#ffffff" opacity="0.9"/>
+  <circle cx="100" cy="100" r="6" fill="#1a1d26"/>
+</svg>

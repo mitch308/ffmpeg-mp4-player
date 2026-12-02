@@ -8,10 +8,16 @@ import { bitrateKbps, dimsFor, type QualityId, type TranscodeMode } from './qual
 // 字段与旧 JS 策略对象一致：copy 策略会显式携带 null（测试断言 null 而非缺省）
 export interface Strategy {
   label: string;
-  video: 'copy' | 'transcode';
+  video: 'copy' | 'transcode' | 'none';
   audio: 'copy' | 'aac' | 'none';
   encoder?: string | null;
   videoBitrate?: number;
+  /** 音频转码目标码率（kbps），仅音频转码策略携带 */
+  audioBitrate?: number | null;
+  /** 采样率 clamp（仅音频转码；源 >96kHz 时为 96000，其余 null/缺省） */
+  ar?: number | null;
+  /** copy 的 flac/opus 进 mp4 需要 -strict -2（实测可能不需要，加上无害） */
+  strictExperimental?: boolean;
   audioLayout?: string | null;
   hwDecode?: string | null;
   decoder?: string | null;
@@ -19,10 +25,15 @@ export interface Strategy {
   scale?: { width: number; height: number; vf: string } | null;
 }
 
+/** 音频 copy 白名单：浏览器 MSE 原生可解、remux 进 fMP4 即可不重编码的编码 */
+export const AUDIO_COPY_CODECS = ['aac', 'mp3', 'flac', 'opus'] as const;
+
 /** 播放请求参数：quality=画质档（默认 origin）、mode=转码/解码模式（默认 auto = 现行自动策略） */
 export interface StrategyOpts {
   quality?: QualityId;
   mode?: TranscodeMode;
+  /** 客户端能力协商：浏览器实际支持的 copy 编码子集（缺省 = 全白名单） */
+  audioCopyCodecs?: string[];
 }
 
 /**
@@ -119,17 +130,61 @@ function transcodeStrategy(probeResult: ProbeResult, caps: Caps, quality: Qualit
 }
 
 /**
+ * 音频策略链：copy(remux) 优先，sw-aac 兜底。
+ * 实际白名单 = 内置白名单 ∩ 客户端上报子集（audioCopyCodecs，缺省 = 全白名单）。
+ * 音频无硬编，转码步骤不受 caps/mode 影响；显式 mode（hw/sw）跳过 copy 与视频语义一致。
+ */
+function audioStrategyChain(probeResult: ProbeResult, opts: StrategyOpts): Strategy[] {
+  const copyAllowed = (opts.quality ?? 'origin') === 'origin' && (opts.mode ?? 'auto') === 'auto';
+  const reported = opts.audioCopyCodecs;
+  const allowed = reported
+    ? AUDIO_COPY_CODECS.filter(c => reported.includes(c))
+    : [...AUDIO_COPY_CODECS];
+  const codec = probeResult.audio?.codec ?? 'unknown';
+
+  const chain: Strategy[] = [];
+  if (copyAllowed && allowed.includes(codec as typeof AUDIO_COPY_CODECS[number])) {
+    chain.push({
+      label: 'copy',
+      video: 'none',
+      audio: 'copy',
+      encoder: null,
+      hwDecode: null,
+      decoder: null,
+      strictExperimental: codec === 'flac' || codec === 'opus'
+    });
+  }
+  const ch = probeResult.audio?.channels || 0;
+  chain.push({
+    label: 'sw',
+    video: 'none',
+    encoder: null,
+    hwDecode: null,
+    decoder: null,
+    audio: 'aac',
+    audioBitrate: 192,
+    ar: (probeResult.audio?.sampleRate || 0) > 96000 ? 96000 : null,
+    audioLayout: ch <= 2 ? null : ch <= 6 ? '5.1' : '7.1',
+    scale: null
+  });
+  return chain;
+}
+
+/**
  * 策略链：直通资格时 [copy, 转码]，否则 [转码]。
  * 上游失败时按序取下一个重试（见 session-manager）。
  *
  * 直通豁免规则：显式选择了解码模式（hw/sw）或指定了阶梯画质时跳过 copy——
  * 直通不经任何解码，与"解码设置"语义冲突；阶梯画质必然重编码。
  *
- * @param {object} probeResult - ffprobe 结果（codec/pixFmt/audio）
+ * @param {object} probeResult - ffprobe 结果（kind/codec/pixFmt/audio）
  * @param {{encoder: string, mode: string}} caps - hw-accel 探测结果
- * @param {StrategyOpts} [opts] - 画质档与解码模式（缺省 = 完全旧行为）
+ * @param {StrategyOpts} [opts] - 画质档/解码模式/音频编码协商（缺省 = 完全旧行为）
  */
 export function strategyChain(probeResult: ProbeResult, caps: Caps, opts: StrategyOpts = {}): Strategy[] {
+  if (probeResult.kind === 'audio') {
+    return audioStrategyChain(probeResult, opts);
+  }
   const quality = opts.quality ?? 'origin';
   const mode = opts.mode ?? 'auto';
   const copyAllowed = quality === 'origin' && mode === 'auto';

@@ -129,3 +129,19 @@ h1 {
   color: #eee;
   cursor: pointer;
 }
+
+/* 媒体类型单选（视频/音频） */
+.media-type {
+  display: flex;
+  justify-content: center;
+  gap: 24px;
+  margin-bottom: 12px;
+  color: #ddd;
+  font-size: 14px;
+}
+.media-type label {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

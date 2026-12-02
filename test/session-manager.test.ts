@@ -176,3 +176,62 @@ test('startStream 不带参数 → 沿用会话当前设置', async () => {
   assert.strictEqual(session.chainIndex, 0);
   destroySession(session.id);
 });
+
+// ===== 音频编码协商参数持久化 =====
+
+test('音频会话持久化 audioCopyCodecs，窄协商跳过 copy', async () => {
+  const s = ensureSamples();
+  const session = await createSession(s.mp3Cover, { audioCopyCodecs: ['aac'] });
+  assert.deepStrictEqual(session.audioCopyCodecs, ['aac']);
+  assert.strictEqual(session.probeResult.kind, 'audio');
+  // 协商交集为空（mp3 不在 ['aac'] 里）→ 起步即 sw
+  assert.strictEqual(currentStrategy(session).label, 'sw');
+  destroySession(session.id);
+});
+
+test('音频会话缺省创建 → 全量白名单，链为 [copy, sw]', async () => {
+  const s = ensureSamples();
+  const session = await createSession(s.mp3Cover);
+  assert.deepStrictEqual(session.audioCopyCodecs, ['aac', 'mp3', 'flac', 'opus']);
+  assert.strictEqual(session.chain.length, 2);
+  assert.strictEqual(session.chain[0].label, 'copy');
+  assert.strictEqual(session.chain[1].label, 'sw');
+  destroySession(session.id);
+});
+
+test('startStream 换 mode 触发重算时携带持久化的协商值', async () => {
+  const s = ensureSamples();
+  // mode=hw 创建（链 [sw]，协商窄化已存），起流显式 mode=auto → 重算必须带上窄协商，
+  // 否则 mp3 会拿到 [copy, sw]
+  const session = await createSession(s.mp3Cover, { mode: 'hw', audioCopyCodecs: ['aac'] });
+  const calls: string[] = [];
+  const factory = fakeFactory([{ data: 10 }], calls);
+  startStream(session, 0, () => {}, () => {}, () => {}, { createProc: factory, mode: 'auto' });
+  assert.deepStrictEqual(calls, ['sw'], `重算后策略应为 sw 单步，实际 ${calls}`);
+  destroySession(session.id);
+});
+
+// 音频降级守卫(评审 I-2):copy 零字节失败沿链降级,且降级后 currentStrategy
+// 为 sw——流路由首字节头正是读这个接缝,降级后头必须反映实际输出 aac
+test('音频 copy 零字节失败 → 降级 sw,currentStrategy 接缝为 sw', async () => {
+  const s = ensureSamples();
+  const session = await createSession(s.mp3Cover);   // mp3 → [copy, sw]
+  const calls: string[] = [];
+  const factory = fakeFactory([{ fail: true }, { data: 10 }], calls);
+  let done = false;
+  startStream(
+    session, 0,
+    () => { done = true; },
+    () => {},
+    () => {},
+    { createProc: factory }
+  );
+  const deadline = Date.now() + 2000;
+  while (!done && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(done, '降级后应成功出数据');
+  assert.deepStrictEqual(calls, ['copy', 'sw'], `降级路径 ${calls}`);
+  assert.strictEqual(currentStrategy(session).label, 'sw');
+  destroySession(session.id);
+});

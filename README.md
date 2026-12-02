@@ -124,29 +124,42 @@ CLI 从环境变量读取 `PORT` 与 `HOST`（`--port`/`--host` 参数优先）�
 
 ## HTTP API
 
-- `POST /api/sessions` — 创建会话并探测源。请求体 `{ "url": "..." }`，另有两个可选字段：
-  - `quality`：画质档 `origin`（默认）/ `720p` / `1080p` / `2k`；仅允许不高于源分辨率的档位（超出 → 400）
+- `POST /api/sessions` — 创建会话并探测源。请求体 `{ "url": "..." }`，另有可选字段：
+  - `quality`：画质档 `origin`（默认）/ `720p` / `1080p` / `2k`；仅允许不高于源分辨率的档位（超出 → 400）；音频源仅接受 `origin`
   - `mode`：解码模式 `auto`（默认，直通优先）/ `hw`（硬解硬编）/ `sw`（软解软编）
-- `GET /api/sessions/:id/stream?start=秒` → fMP4 流（`video/mp4`）；可选 query 参数 `quality` / `mode`，语义同上，合法值持久化到会话（后续流请求沿用）
+  - `audioCopyCodecs`：音频会话的浏览器能力协商——客户端支持的 copy 编码子集（缺省 = 全白名单），服务端按交集决定音频策略链
+- `GET /api/sessions/:id/stream?start=秒` → fMP4 流。视频会话恒 `video/mp4`；音频会话为音频版 fMP4，响应头 `X-Fmp4-Output-Codec` 声明实际输出编码（`Content-Type: audio/mp4` 在首字节时随头一起下发，降级后仍准确）；可选 query 参数 `quality` / `mode`，语义同上，合法值持久化到会话（后续流请求沿用）
 - `DELETE /api/sessions/:id` → 销毁会话
 - `GET /api/status` → `{ activeSessions, hw: { encoder, label, mode } }`
 - `GET /api/player-config` → `{ readHighWaterSec, readLowWaterSec }`（播放器读泵水位线，源自启动配置）
 - `POST /api/logs` — 前端播放器日志批量上报。请求体 `{ entries: [{ level, tag, message }] }`（单批 ≤100 条，message 截断 2000 字符），服务端经统一 logger 以 `[fmp4][client <tag>]` 前缀输出
+- `GET /api/audio/metadata?src=…` → `{ title, artist, album, durationSec, hasCover }`（标题缺失回退文件名；无音频流 → 400）
+- `GET /api/audio/cover?src=…` → 内嵌封面 jpeg（`Cache-Control: public, max-age=3600`；无封面 → 404）
 
-`POST /api/sessions` 响应字段：
+`POST /api/sessions` 响应字段（`kind` 区分两种形态）：
 
 | 字段 | 说明 |
 |---|---|
-| `sessionId` / `duration` / `width` / `height` / `codec` / `pixFmt` | 源信息 |
-| `audioCodec` | 输出音频编码，恒为 `aac`；无音频轨时为 `null` |
-| `streamMode` / `encoder` / `hw` | 实际生效策略 `copy` / `hw` / `sw`；编码器名（直通时为 `copy`）；是否硬编 |
-| `qualities` | 可用画质档数组，降序，`origin` 恒在末位 |
+| `kind` | `video` / `audio`（旧版客户端忽略此字段不影响其余字段） |
+| `sessionId` / `duration` / `width` / `height` / `codec` / `pixFmt` | 源信息（音频会话 width/height 为 0，`codec` 为源音频编码名） |
+| `audioCodec` | 视频会话：输出音频编码，恒为 `aac`；无音频轨时为 `null`。音频会话：源音频编码名 |
+| `sampleRate` / `channels` / `outputAudioCodec` | 仅音频会话：采样率 / 声道数 / 实际输出编码（copy → 源编码；转码 → `aac`） |
+| `streamMode` / `encoder` / `hw` | 实际生效策略 `copy` / `hw` / `sw`；编码器名（直通时为 `copy`）；是否硬编（音频会话无 hw） |
+| `qualities` | 可用画质档数组，降序，`origin` 恒在末位（音频恒 `['origin']`） |
 | `hwAvailable` | 部署机硬编可用性（前端用于显隐"硬解"选项） |
 | `requestedQuality` / `requestedMode` | 本次请求的画质档 / 解码模式 |
 
+### 音频支持
+
+音频会话与视频共用同一套会话/流/seek/恢复机制与生命周期事件（`stop`/`idle`/`busy`/`crash`），策略链为 `copy(remux) → transcode(AAC 192k)`：
+
+- copy 白名单：`aac` / `mp3` / `flac` / `opus`（浏览器 MSE 原生可解，只重新封装不重编码；客户端可经 `audioCopyCodecs` 协商收窄）
+- 白名单外（ape / wv / wma / dsf / pcm 等）转 AAC 192kbps，多声道强制标准布局，采样率按源（>96kHz clamp 到 96k）
+- 输出为音频版 fMP4（1 秒分片），前端 `/audio.html` 经 MSE 播放，seek = 杀流重启（同视频）
+
 ## iframe 嵌入
 
-播放器可作为 iframe 嵌入任意页面（需与本服务同源访问，或直接指向服务地址）：
+视频播放器：
 
 ```html
 <iframe
@@ -156,7 +169,18 @@ CLI 从环境变量读取 `PORT` 与 `HOST`（`--port`/`--host` 参数优先）�
 ></iframe>
 ```
 
+音频播放页（取色渐变背景 + 旋转 CD + 歌曲信息 + 播放条，元数据与内嵌封面由服务端提取）：
+
+```html
+<iframe
+  src="http://<host>:<port>/audio.html?src=<encodeURIComponent(音频地址)>&autoplay=1"
+  allow="autoplay"
+></iframe>
+```
+
 ### URL 参数
+
+视频页 `/player.html`：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -184,6 +208,15 @@ window.addEventListener('message', (e) => {
   }
 });
 ```
+
+音频页 `/audio.html` 参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `src` | 必需 | 音频地址（`encodeURIComponent` 后传入） |
+| `autoplay` | `1` | 自动播放；宿主 iframe 需带 `allow="autoplay"`（被拦时页面显示「点击起播」覆盖层兜底） |
+| `volume` / `mute` | 缓存 | 同视频页语义 |
+| `highwater` / `lowwater` | 服务端配置 | 同视频页语义 |
 
 ### 父窗口控制播放
 

@@ -12,7 +12,10 @@ export default defineConfig({
     outDir: fileURLToPath(new URL('./dist/client', import.meta.url)),
     emptyOutDir: true,
     rollupOptions: {
-      input: { player: fileURLToPath(new URL('./src/client/player.html', import.meta.url)) }
+      input: {
+        player: fileURLToPath(new URL('./src/client/player.html', import.meta.url)),
+        audio: fileURLToPath(new URL('./src/client/audio.html', import.meta.url))
+      }
     }
   }
 });

@@ -33,6 +33,42 @@ export function buildArgs(url: string, startTime: number, strategy: Strategy): s
 
   const outputOpts: string[] = [];
 
+  if (strategy.video === 'none') {
+    // 音频会话：显式映射首条音频轨（与 probe「首个音频流」口径一致，
+    // 同时把 mp3/flac 的 attached_pic 封面流排除在输出外），不进任何视频分支
+    outputOpts.push('-map', '0:a:0');
+    if (strategy.audio === 'copy') {
+      if (strategy.strictExperimental) {
+        // flac/opus 进 mp4 的 muxer 实验性标记（实测部分版本要求，加上无害）
+        outputOpts.push('-strict', '-2');
+      }
+      outputOpts.push('-c:a', 'copy');
+    } else if (strategy.audio === 'aac') {
+      const kbps = strategy.audioBitrate || 192;
+      outputOpts.push('-c:a', 'aac', '-b:a', `${kbps}k`);
+      if (strategy.ar) {
+        // 原生 aac 编码器采样率上限 96kHz，超限源不 clamp 会直接失败到终态
+        outputOpts.push('-ar', String(strategy.ar));
+      }
+      if (strategy.audioLayout) {
+        // 5.1(side) 等布局会让 ffmpeg 写出 chanCfg=0 的 ASC，Chrome MSE 拒绝；强制标准布局
+        outputOpts.push('-af', `aformat=channel_layouts=${strategy.audioLayout}`);
+      }
+    } else {
+      outputOpts.push('-an');
+    }
+    outputOpts.push(
+      '-map_chapters', '-1',
+      '-f', 'mp4',
+      // 纯音频流没有视频关键帧，frag_keyframe 会逐帧分片甚至不分片，
+      // 必须显式 1 秒分片保证流式性
+      '-movflags', 'empty_moov+default_base_moof',
+      '-frag_duration', '1000000',
+      'pipe:1'
+    );
+    return [...inputOpts, ...outputOpts];
+  }
+
   if (strategy.video === 'copy') {
     outputOpts.push('-c:v', 'copy', '-avoid_negative_ts', 'make_zero');
   } else {

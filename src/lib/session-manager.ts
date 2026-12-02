@@ -6,6 +6,7 @@ import { strategyChain } from './stream-strategy';
 import { log } from './logger';
 import type { Caps } from './hw-accel';
 import { type QualityId, type TranscodeMode } from './quality';
+import { AUDIO_COPY_CODECS } from './stream-strategy';
 import type { ProbeResult } from './ffprobe';
 import type { Strategy } from './stream-strategy';
 
@@ -37,6 +38,7 @@ export interface Session {
   caps: Caps;                                   // 会话创建时的硬件能力快照（重算链用，避免 startStream 异步化）
   requestedQuality: QualityId;                  // 当前画质档（流请求参数持久化于此）
   requestedMode: TranscodeMode;                 // 当前解码模式
+  audioCopyCodecs: string[];                    // 音频 copy 白名单的客户端协商子集（音频会话重算链用）
   chain: Strategy[];
   chainIndex: number;
   process: { pid: number; kill(): void } | null;
@@ -54,12 +56,13 @@ const sessions = new Map<string, Session>();
  */
 export async function createSession(
   url: string,
-  opts: { quality?: QualityId; mode?: TranscodeMode } = {}
+  opts: { quality?: QualityId; mode?: TranscodeMode; audioCopyCodecs?: string[] } = {}
 ): Promise<Session> {
   const id = generateId();
   const [probeResult, caps] = await Promise.all([probe(url), getCaps()]);
   const requestedQuality = opts.quality ?? 'origin';
   const requestedMode = opts.mode ?? 'auto';
+  const audioCopyCodecs = opts.audioCopyCodecs ?? [...AUDIO_COPY_CODECS];
   const session: Session = {
     id,
     url,
@@ -67,7 +70,8 @@ export async function createSession(
     caps,
     requestedQuality,
     requestedMode,
-    chain: strategyChain(probeResult, caps, { quality: requestedQuality, mode: requestedMode }),
+    audioCopyCodecs,
+    chain: strategyChain(probeResult, caps, { quality: requestedQuality, mode: requestedMode, audioCopyCodecs }),
     chainIndex: 0,
     process: null,
     lastActivity: Date.now(),
@@ -121,7 +125,7 @@ export function startStream(
   if (quality !== session.requestedQuality || mode !== session.requestedMode) {
     session.requestedQuality = quality;
     session.requestedMode = mode;
-    session.chain = strategyChain(session.probeResult, session.caps, { quality, mode });
+    session.chain = strategyChain(session.probeResult, session.caps, { quality, mode, audioCopyCodecs: session.audioCopyCodecs });
     session.chainIndex = 0;
   }
 

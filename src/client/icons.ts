@@ -8,16 +8,20 @@ import cog from './icons/cog.svg?raw';
 import arrowDown from './icons/arrow-down.svg?raw';
 import fullscreen from './icons/fullscreen.svg?raw';
 import fullscreenExit from './icons/fullscreen-exit.svg?raw';
+import defaultCover from './icons/default-cover.svg?raw';
 
 export type IconName =
   | 'play' | 'pause' | 'volume-mute' | 'volume-unmute'
-  | 'cog' | 'arrow-down' | 'fullscreen' | 'fullscreen-exit';
+  | 'cog' | 'arrow-down' | 'fullscreen' | 'fullscreen-exit'
+  | 'default-cover';
 
 const ICONS: Record<IconName, string> = {
   play, pause,
   'volume-mute': volumeMute, 'volume-unmute': volumeUnmute,
   cog, 'arrow-down': arrowDown,
-  fullscreen, 'fullscreen-exit': fullscreenExit
+  fullscreen, 'fullscreen-exit': fullscreenExit,
+  // 默认唱片封面为固定配色，不走 currentColor 体系
+  'default-cover': defaultCover
 };
 
 /** 将图标 SVG 注入元素（覆盖 innerHTML） */
