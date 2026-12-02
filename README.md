@@ -248,6 +248,8 @@ npm run dev
 
 开发路径不构建任何产物；`childProcess` 模式依赖 `dist/child.cjs`，需构建后经 `npm start` 验证。`public/` 下的静态文件改动无热更，需手动刷新。
 
+只改前端时可脱离编排单独起 vite（`npx vite -c vite.config.dev.ts`，仍代理 `/api` 到 21000，后端需自行先起）；产物构建走 `npm run build`（`vite.config.client.ts`）。
+
 构建与测试（`npm run build` / `npm test`）需要 Node ≥ 22（vite@8 / vitest@5 工具链要求）；构建产物与已发布的包本身在 Node ≥ 18 上运行。
 
 ## 许可
