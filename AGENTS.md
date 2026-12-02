@@ -2,7 +2,8 @@
 
 ## 常用命令
 
-- `npm start` — 启动 CLI（`node dist/bin.cjs`）；开发时先 `npm run build`
+- `npm run dev` — 零构建开发编排（`scripts/dev.mjs`）：后端 `tsx watch src/bin.ts` 源码直跑（固定 `--port 21000`，仅 dev 传参，生产 CLI 端口逻辑不变；源码改动自动重启，前端凭恢复链自动接上）+ vite dev server 前端（固定 `:5273`，`strictPort`；CSS 真 HMR，TS 改动整页刷新；`/api` 全量代理到后端）。入口 `http://localhost:5273/`（demo，publicDir 指仓库根 `public/`）、`/player.html`、`/audio.html`。`public/` 静态文件改动无热更需手动刷新；`childProcess` 模式依赖 `dist/child.cjs`，属构建路径，dev 不构建。
+- `npm start` — 启动 CLI（`node dist/bin.cjs`）；开发用 `npm run dev`，起构建产物时先 `npm run build`
 - `npm run build` — vite 四连构建（主库 es+cjs → `dist/index.*`，child → `dist/child.cjs`，bin → `dist/bin.cjs`，前端 → `dist/client/`）
 - `npm test` — 运行 vitest（先自动构建：`npm run build && vitest run`）
 - 跑单个测试文件：`npx vitest run test/ffmpeg-process.test.ts`
@@ -47,6 +48,8 @@
 - QSV 硬解必须用显式解码器（`-c:v hevc_qsv` 等，见 `src/lib/hw-accel.ts` 的 `decoderByCodec`），不要用 `-hwaccel qsv` 提示：提示路径 + 硬件编码器组合存在每帧表面泄漏（内存 ~48MB/s 增长，数分钟后 ffmpeg 无声崩溃，表现为播放中途断流且无任何日志）；显式解码器稳定且约 3-4x 实时。其他厂商（nvenc/amf）未经本机验证，暂保留 -hwaccel 提示。
 - 客户端 `pumpReader` 的水位线（45s 暂停 / 15s 恢复）不能删：转码速度远快于实时，无水位线时缓冲无上限增长，配额自救分支会被**正常文件**触达——表现为停泵-涓流自平衡、播放追平缓冲即停顿（现语义见下条「配额压力 = 停泵自愈」，不再丢 chunk）；水位线保证领先 ≤45s，配额分支对正常文件零触达。
 - 配额压力 = 停泵自愈（`src/client/quota.ts` 纯函数三态决策）：QuotaExceededError 时分片无条件回队头——可驱逐（缓冲起点 < 播放头 20s 前）就单周期 `sb.remove`；无可驱逐就停泵（`quotaParked`，1s 定时器是恒定唤醒源，暂停态没有 timeupdate）；buffered 为空走恢复链。任何分支不丢分片（丢分片 = buffered 空洞 = 撞洞卡死的种子）。park 播放头冻结且 5s 无进展 → 走恢复链逃生，杜绝"既不续播也不报错"的静默挂死。正常文件配额分支零触达（水位线保证领先 ≤45s ≪ 配额）。病态文件（时间戳损坏致 MSE 内部核算异常膨胀）会进入涓流自平衡；日志降噪 = 压力期首条 warn + 缓解/销毁时汇总。
+- 工具脚本（.mjs）解析 CLI 路径必须用 `createRequire(...).resolve()` 只取字符串路径，**绝不能 `require('tsx/cli')`**：那是 ESM CLI 模块，加载即执行其顶层参数解析——拿宿主 process.argv 当 tsx 参数，找不到脚本后 `process.exit(0)`，整个编排进程静默消失（无报错无日志，exit 0）。vite 的 exports 不暴露 bin 入口，需 `resolve('vite/package.json')` 定位包目录再拼 `bin/vite.js`。
+- vite dev（非 middlewareMode）会把 **stdin EOF 当 SIGTERM**：`setupSIGTERMListener` 除挂 SIGTERM 外还挂 `process.stdin.on('end')` → `server.close()` 后**无条件 `process.exit()`**。宿主 stdin 关闭的场景（CI/后台任务/管道）会在启动后数百毫秒内静默自杀。编排脚本 spawn 子进程时 stdin 必须用父进程持有的 pipe（`stdio: ['pipe', ...]` 且永不关闭）。另：vite 默认绑 `localhost`（Windows 上常解析为 ::1），`127.0.0.1` 直连会被拒——dev 配置显式 `server.host: '127.0.0.1'`。
 - 0s-seek 竞态 = 逻辑播放位 + 值匹配自拨：`video.load()` 会把 currentTime 重置为 0，重建窗口内（`rebuilding`）任何恢复点/换档位置必须经 `logicalPosition()`（= `pendingSeekStart ?? currentTime`）取值，否则流被重建到片头（实测尾部 seek 后落在 0s）。程序化拨头在 `loadedmetadata` 执行，其 seeking 事件由 onSeeking 的**值匹配**识别（目标 ≈ `pendingSeekStart` ±0.25s）——不要改回布尔标志（`selfSeeking` 已删）：标志会被窗口内其他 seeking 事件误消费，真实自拨反被当作用户 seek 而误重建。autoPlay 的消费必须避开拨头落地前：canplay 守卫须同时含 `rebuilding || pendingSeekStart !== undefined`（teardown→sourceopen 窗口内 pendingSeekStart 短暂为 undefined，旧媒体翻腾出的 canplay 会在位置 0 消费 autoPlay，拨头后无人补播——实测尾部 seek 冻结在落点），补播挂 seeked 值匹配处（此时 readyState 已 4、canplay 不再触发）。
 - QSV 路径缩放必须用普通 `scale`，不要用 `scale_qsv`：后者运行时损坏（"Impossible to convert between the formats"+"Function not implemented"）；普通 scale + 显式 qsv 解码器可用（get_format 协商让解码器输出系统内存帧，硬解仍生效）。结论基于 ffmpeg 6.1.1 实测，升级 7.x 需复验（见 `src/lib/hw-accel.ts` 的 `scaleHwFilter` 注释）。
 - 客户端流中断走自动恢复（`handleStreamFailure`：先同会话重连，连续失败达阈值或遇 404 时用保留的 sourceUrl **重建会话**，指数退避约 47s 窗口，参数在 `src/client/recovery.ts` 纯函数），不要改回直接 setError：数小时长片播放中瞬时网络抖动（切后台被系统/浏览器切断、休眠唤醒等）与服务重启（宿主监听 crash 后重启，客户端重试自动接上）都不应终局报废播放。HTTP 错误（404/5xx）也走恢复链而非终态 fail。

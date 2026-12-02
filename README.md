@@ -236,7 +236,19 @@ player.postMessage({ source: 'fmp4-parent', type: 'pause' }, '*');
 
 ## 开发
 
-从源码构建（`npm run build` / `npm test`）需要 Node ≥ 22（vite@8 / vitest@5 工具链要求）；构建产物与已发布的包本身在 Node ≥ 18 上运行。
+```bash
+npm run dev
+```
+
+零构建开发编排（`scripts/dev.mjs`）：
+
+- **前端**：vite dev server（固定 `127.0.0.1:5273`），`/player.html`、`/audio.html` 直接访问；CSS 真 HMR 即时生效，TS 改动整页刷新。`/api` 全量代理到后端（含 fMP4 流端点），demo 页（仓库根 `public/`）同样可用。
+- **后端**：`tsx watch src/bin.ts` 源码直跑（固定 `--port 21000`），改动自动重启；前端凭自动恢复链接上重启后的服务。
+- 入口：`http://127.0.0.1:5273/`（demo）。
+
+开发路径不构建任何产物；`childProcess` 模式依赖 `dist/child.cjs`，需构建后经 `npm start` 验证。`public/` 下的静态文件改动无热更，需手动刷新。
+
+构建与测试（`npm run build` / `npm test`）需要 Node ≥ 22（vite@8 / vitest@5 工具链要求）；构建产物与已发布的包本身在 Node ≥ 18 上运行。
 
 ## 许可
 
