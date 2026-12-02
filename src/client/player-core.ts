@@ -16,6 +16,7 @@
 
 import { clientLog } from './logger';
 import { recoveryDelayMs, REBUILD_AFTER_FAILURES, RECOVERY_LIMIT } from './recovery';
+import { resolveQuotaAction, resolveParkTickAction, PARK_TICK_MS, PARK_STALL_MS, PENDING_HIGH, PENDING_LOW, PENDING_POLL_MS } from './quota';
 
 export type QualityId = 'origin' | '720p' | '1080p' | '2k';
 export type ModeId = 'auto' | 'hw' | 'sw';
@@ -143,13 +144,24 @@ export class PlayerCore {
   private abortController: AbortController | null = null;
   private pendingBuffers: ArrayBuffer[] = [];
   private rebuilding = false;      // MediaSource 重建期间，抑制 seeking 处理
-  private selfSeeking = false;     // 程序化设置 currentTime 标志，onSeeking 消费一次
   private autoPlay = false;        // canplay 后是否自动续播
   private networkFailStreak = 0;   // 连续数据层失败次数（MSE 成功接受分片才清零）
   /** 上一次数据层失败的恢复点:用于检测「同一位置反复失败」的毒区循环 */
   private lastDataFailResumeAt: number | null = null;
   /** 待拨播放头(重建流数据就绪后应用,见 loadedmetadata 处理) */
   private pendingSeekStart?: number;
+  // ===== 配额停泵状态机(见 docs/superpowers/specs/2026-12-02-core-stability-design.md) =====
+  private quotaParked = false;       // 停泵中:appendBuffer 全部暂停,等驱逐窗口随播放头扩大
+  private parkTimer: ReturnType<typeof setInterval> | null = null;
+  private parkLastPosition = 0;      // 上次记录的播放头(撞墙逃生判据)
+  private parkLastEvictions = 0;     // 上次记录的驱逐计数(驱逐成功也算进展)
+  private parkLastProgressAt = 0;    // 最近一次进展时刻
+  private quotaEvictions = 0;        // 压力期累计发起的驱逐次数(诊断与汇总用)
+  private inQuotaPressure = false;   // 配额压力期:首条 warn 已直出,后续事件静默计数
+  private quotaEvents = 0;           // 压力期配额事件计数
+  private quotaParks = 0;            // 压力期停泵次数
+  /** 延迟的 endOfStream 标志:停泵/队列未清空时置位,pumpBuffer 排空点补执行 */
+  private eofPending = false;
   private destroyed = false;
 
   private constructor(
@@ -250,7 +262,7 @@ export class PlayerCore {
     this.quality = quality;
     this.mode = mode;
     if (!changed) return;
-    const t = this.video.currentTime;
+    const t = this.logicalPosition();
     const wasPlaying = !this.video.paused && !this.video.ended;
     clientLog.info(this.logTag, `切换画质/解码 quality=${quality} mode=${mode} 从 ${t}s 继续`);
     this.teardownMediaSource();
@@ -275,7 +287,12 @@ export class PlayerCore {
 
   private teardownMediaSource(): void {
     this.gen++; // 使所有在途异步操作失效
-    this.selfSeeking = false; // 复位自激标志，防止上次程序化 seek 未被消费而残留
+    // 清待拨目标:新流若 start=0 则 attachSourceBuffer 不会重新置位,残留旧值
+    // 会让 onSeeking 值匹配分支误吞用户 seek(logicalPosition 也随之失真)
+    this.pendingSeekStart = undefined;
+    this.eofPending = false;
+    this.relieveQuotaPressure('销毁');
+    this.stopPark(); // 停泵状态与定时器随流上下文销毁(新流重建后重新决策)
     if (this.abortController) {
       try { this.abortController.abort(); } catch { /* 已中止 */ }
       this.abortController = null;
@@ -442,7 +459,7 @@ export class PlayerCore {
       return;
     }
     this.networkFailStreak++;
-    const resumeAt = resumeAtOverride ?? this.video.currentTime;
+    const resumeAt = resumeAtOverride ?? this.logicalPosition();
     // 播放意图:元素在播,或已有待消费的自动播放意图(seek 重建路径)——恢复后都应续播
     const wasPlaying = this.autoPlay || (!this.video.paused && !this.video.ended);
     const rebuild = sessionGone || this.networkFailStreak >= REBUILD_AFTER_FAILURES;
@@ -523,6 +540,20 @@ export class PlayerCore {
 
     const step = (): void => {
       if (myGen !== this.gen) return;
+      if (this.pendingBuffers.length > PENDING_HIGH) {
+        // 队列积压(配额停泵等):读泵停车等排空——纯背压不丢数据,与秒级水位线同性质。
+        // 正常文件 pending 常态 ~1 个分片,此分支零触达;gen 失配后轮询链自动断裂
+        const onResume = (): void => {
+          if (myGen !== this.gen) return;
+          if (this.pendingBuffers.length > PENDING_LOW) {
+            setTimeout(onResume, PENDING_POLL_MS);
+            return;
+          }
+          step();
+        };
+        setTimeout(onResume, PENDING_POLL_MS);
+        return;
+      }
       if (bufferedAhead() > READ_HIGH_WATER) {
         // 停靠：等播放消耗。timeupdate 仅在播放时触发，暂停时停靠是正确行为；
         // seek/换流会 gen++，监听器自行退役
@@ -542,10 +573,15 @@ export class PlayerCore {
       reader.read().then(res => {
         if (myGen !== this.gen) return;
         if (res.done) {
-          // 流自然结束：结束当前 MediaSource
+          // 流自然结束:结束当前 MediaSource。停泵中/队列未清空时推迟(eofPending)——
+          // ended 态下 remove/appendBuffer 全部抛 InvalidStateError,会掐断病态文件的
+          // 涓流恢复;正常文件到达 EOF 时队列通常已排空,走立即执行路径(行为不变)
           const ms = this.mediaSource;
-          if (ms && ms.readyState === 'open' && this.sourceBuffer && !this.sourceBuffer.updating) {
+          if (ms && ms.readyState === 'open' && this.sourceBuffer && !this.sourceBuffer.updating
+              && this.pendingBuffers.length === 0 && !this.quotaParked) {
             try { ms.endOfStream(); } catch { /* 已结束 */ }
+          } else {
+            this.eofPending = true;
           }
           return;
         }
@@ -569,7 +605,12 @@ export class PlayerCore {
 
   private pumpBuffer(): void {
     const sb = this.sourceBuffer;
-    if (!sb || sb.updating || this.pendingBuffers.length === 0) return;
+    if (!sb || this.quotaParked) return; // 停泵期:分片留队头,park 定时器唤醒后恢复
+    if (sb.updating || this.pendingBuffers.length === 0) {
+      this.relieveQuotaPressure('缓解'); // 队列排空点:压力期自然结束的汇总时机
+      this.flushEofPending(); // 队列排空点:补执行延迟的 endOfStream
+      return;
+    }
     const next = this.pendingBuffers.shift()!;
     try {
       sb.appendBuffer(next);
@@ -578,43 +619,156 @@ export class PlayerCore {
       this.networkFailStreak = 0;
       this.lastDataFailResumeAt = null;
     } catch (e) {
-      if ((e as Error).name === 'QuotaExceededError' && sb.buffered.length > 0) {
-        // 缓冲区配额耗尽：异步移除已播放部分（currentTime 之前 20s）释放空间，
-        // 把当前分片放回队头，等 remove 触发的 updateend 后自动重试
-        const removeEnd = Math.max(0, this.video.currentTime - 20);
-        clientLog.warn(this.logTag, `MSE 配额耗尽，移除 ${removeEnd}s 前已播放缓冲`);
-        if (sb.buffered.start(0) < removeEnd) {
-          this.pendingBuffers.unshift(next);
+      if ((e as Error).name === 'QuotaExceededError') {
+        // 配额自救(禁止丢分片,见 quota.ts 头注释):分片无条件放回队头,
+        // 按纯函数决策驱逐旧缓冲 / 停泵等播放推进 / 走恢复链
+        this.pendingBuffers.unshift(next);
+        const removeEnd = Math.max(0, this.logicalPosition() - 20);
+        const action = resolveQuotaAction({
+          bufferedStart: sb.buffered.length > 0 ? sb.buffered.start(0) : null,
+          removeEnd
+        });
+        if (action === 'remove') {
+          this.noteQuotaEvent(removeEnd);
+          // 单周期驱逐:先解除停泵再发起——驱逐完成的 updateend 会触发 pumpBuffer
+          // 自动重试 append;sb.updating 守卫挡住在途 remove,不会形成 remove 连环
+          this.quotaEvictions++;
+          this.stopPark();
           try { sb.remove(sb.buffered.start(0), removeEnd); }
-          catch { this.pumpBuffer(); } // remove 失败：丢弃当前分片，继续排空
+          catch { this.enterPark(); } // remove 同步抛错(updating 竞态):停泵,不丢分片
+        } else if (action === 'park') {
+          this.noteQuotaEvent(removeEnd);
+          this.enterPark(); // 无可驱逐范围:停泵等播放头推进,纯暂停不丢数据
         } else {
-          this.pumpBuffer(); // 无可移除范围：丢弃当前分片，避免死循环
+          // 'recover':buffered 为空,驱逐与停泵都无意义,走有界恢复链
+          this.noteQuotaEvent(removeEnd);
+          this.relieveQuotaPressure('恢复');
+          this.stopPark();
+          this.handleStreamFailure(this.gen, false, this.logicalPosition());
         }
-      } else {
-        // MS 已结束/关闭:泵入位置进入了无法追加的坏数据区(源时间戳损坏等)。
-        // 从失败点决策恢复(跳过坏数据区),streak 仅在成功 append 后清零,
-        // 保证坏区反复出现时有界并最终可终态
-        if (!this.mediaSource || this.mediaSource.readyState !== 'open') {
-          const skipTo = this.dataFailResumeAt();
-          clientLog.warn(
-            this.logTag,
-            `appendBuffer 失败（${(e as Error).name}，MS ${this.mediaSource?.readyState}），` +
-            `跳过坏数据区，从 ${formatTime(skipTo)} 继续`
-          );
-          this.teardownMediaSource();
-          this.handleStreamFailure(this.gen, false, skipTo);
-          return;
-        }
-        // 其他 append 错误此前完全静默（排查"播放失败但无日志"的盲区），至少记下错误名
-        // 附诊断:MS readyState / SB updating / 队列积压,定位跨重建竞态
+        return;
+      }
+      // MS 已结束/关闭:泵入位置进入了无法追加的坏数据区(源时间戳损坏等)。
+      // 从失败点决策恢复(跳过坏数据区),streak 仅在成功 append 后清零,
+      // 保证坏区反复出现时有界并最终可终态
+      if (!this.mediaSource || this.mediaSource.readyState !== 'open') {
+        const skipTo = this.dataFailResumeAt();
         clientLog.warn(
           this.logTag,
-          `appendBuffer 失败（${(e as Error).name}）ms=${this.mediaSource?.readyState} ` +
-          `updating=${sb.updating} pending=${this.pendingBuffers.length} 丢弃该分片`
+          `appendBuffer 失败（${(e as Error).name}，MS ${this.mediaSource?.readyState}），` +
+          `跳过坏数据区，从 ${formatTime(skipTo)} 继续`
         );
-        this.pumpBuffer(); // 其他错误：丢弃当前分片，继续排空
+        this.teardownMediaSource();
+        this.handleStreamFailure(this.gen, false, skipTo);
+        return;
       }
+      // 其他 append 错误此前完全静默（排查"播放失败但无日志"的盲区），至少记下错误名
+      // 附诊断:MS readyState / SB updating / 队列积压,定位跨重建竞态
+      clientLog.warn(
+        this.logTag,
+        `appendBuffer 失败（${(e as Error).name}）ms=${this.mediaSource?.readyState} ` +
+        `updating=${sb.updating} pending=${this.pendingBuffers.length} 丢弃该分片`
+      );
+      this.pumpBuffer(); // 其他错误：丢弃当前分片，继续排空
     }
+  }
+
+  // ===== 配额停泵状态机 =====
+
+  /** 延迟的 endOfStream:队列排空且 SB 空闲时补执行(置位点见 pumpReader done 分支) */
+  private flushEofPending(): void {
+    if (!this.eofPending) return;
+    const ms = this.mediaSource;
+    if (!ms || ms.readyState !== 'open') {
+      this.eofPending = false; // 流上下文已死/已结束,无事可做
+      return;
+    }
+    if (this.sourceBuffer && !this.sourceBuffer.updating && this.pendingBuffers.length === 0) {
+      this.eofPending = false;
+      try { ms.endOfStream(); } catch { /* 已结束 */ }
+    }
+  }
+
+  /** 进入停泵:无可驱逐范围,等播放头推进扩大驱逐窗口(TCP 背压沿链路传导,ffmpeg 上游暂停) */
+  private enterPark(): void {
+    if (this.quotaParked) return;
+    const myGen = this.gen;
+    this.quotaParked = true;
+    this.quotaParks++;
+    this.parkLastPosition = this.video.currentTime;
+    this.parkLastEvictions = this.quotaEvictions;
+    this.parkLastProgressAt = Date.now();
+    // 定时器是恒定唤醒源:暂停态没有 timeupdate,不能靠播放事件恢复
+    this.parkTimer = setInterval(() => this.parkTick(myGen), PARK_TICK_MS);
+  }
+
+  /** 停泵周期检查:恢复驱逐 / 撞墙逃生 */
+  private parkTick(myGen: number): void {
+    if (myGen !== this.gen) { this.stopParkTimer(); return; }
+    const sb = this.sourceBuffer;
+    const t = this.video.currentTime;
+    const moved = t - this.parkLastPosition > 0.5;
+    const evicted = this.quotaEvictions !== this.parkLastEvictions;
+    const stalledMs = Date.now() - this.parkLastProgressAt;
+    const action = resolveParkTickAction({ moved, evicted, stalledMs });
+    if (action === 'continue') {
+      this.parkLastPosition = t;
+      this.parkLastEvictions = this.quotaEvictions;
+      this.parkLastProgressAt = Date.now();
+    } else if (action === 'escape') {
+      // 撞墙逃生:播放头冻结且久无驱逐,继续等是静默挂死 → 走有界恢复链
+      clientLog.warn(this.logTag, `配额停泵 ${PARK_STALL_MS}ms 无进展（播放头 ${formatTime(t)}），走恢复链`);
+      this.stopPark();
+      this.handleStreamFailure(myGen, false, this.logicalPosition());
+      return;
+    }
+    // 'try-evict':驱逐窗口随播放头扩大——一旦可驱逐,解除停泵并发起一次 remove
+    // (其 updateend 触发 pumpBuffer 自动续流;sb.updating 守卫挡住在途操作)
+    const removeEnd = Math.max(0, this.logicalPosition() - 20);
+    if (sb && !sb.updating && sb.buffered.length > 0 && sb.buffered.start(0) < removeEnd) {
+      const start0 = sb.buffered.start(0);
+      this.quotaEvictions++;
+      this.stopPark();
+      try { sb.remove(start0, removeEnd); }
+      catch { this.enterPark(); }
+    }
+  }
+
+  private stopParkTimer(): void {
+    if (this.parkTimer !== null) {
+      clearInterval(this.parkTimer);
+      this.parkTimer = null;
+    }
+  }
+
+  /** 解除停泵:恢复 appendBuffer 排空队列 */
+  private stopPark(): void {
+    this.quotaParked = false;
+    this.stopParkTimer();
+  }
+
+  // ===== 配额日志降噪 =====
+
+  /** 配额事件记账:压力期首条 warn 直出(含驱逐窗口诊断),后续静默计数 */
+  private noteQuotaEvent(removeEnd: number): void {
+    if (!this.inQuotaPressure) {
+      this.inQuotaPressure = true;
+      this.quotaEvents = 0;
+      this.quotaParks = 0;
+      this.quotaEvictions = 0;
+      clientLog.warn(this.logTag, `MSE 配额压力开始，移除 ${removeEnd}s 前缓冲自救`);
+    }
+    this.quotaEvents++;
+  }
+
+  /** 压力期汇总(缓解/恢复/终态/销毁四个有界时机触发),非压力期为无副作用空操作 */
+  private relieveQuotaPressure(reason: string): void {
+    if (!this.inQuotaPressure) return;
+    this.inQuotaPressure = false;
+    clientLog.info(
+      this.logTag,
+      `配额压力${reason}：期间事件 ${this.quotaEvents} 次，驱逐 ${this.quotaEvictions} 次，停泵 ${this.quotaParks} 次`
+    );
   }
 
   // ===== 内部：video 元素事件 =====
@@ -630,15 +784,20 @@ export class PlayerCore {
 
   private onSeeking = (): void => {
     if (this.rebuilding) return;           // src 变更期间忽略
-    // 消费 startStreamAt 中程序化设置 currentTime 触发的自激 seek（拨回 start 以对齐
-    // 新缓冲区）。置位必伴随一次 currentTime 变化，seeking 必触发，标志必被消费；
-    // 此处 return 跳过重建，防无限循环。
-    if (this.selfSeeking) {
-      this.selfSeeking = false;
+    const t = this.video.currentTime;
+    // 值匹配自拨识别:程序化拨头(重建流数据就绪后对齐时间线,见 loadedmetadata)触发的
+    // seeking 事件目标必为 pendingSeekStart。用值匹配替代布尔标志——标志可能被窗口内
+    // 其他 seeking 事件误消费,真实自拨反被当作用户 seek 而误重建(0s-seek 竞态路径之一)。
+    // 此处只跳过重建处理,不消费 pendingSeekStart——消费在 seeked(拨头完成)时做,
+    // 避免重建窗口内杂散 seeked(位置 0)提前消费 autoPlay(实测尾部 seek 冻结在落点)
+    if (this.pendingSeekStart !== undefined && Math.abs(t - this.pendingSeekStart) < 0.25) return;
+    if (this.isBufferedAt(t)) {
+      // 已缓冲，交给原生播放。此处 seek(用户点击已缓冲区/waiting 跳段)取代了在途拨头
+      // 目标时,旧目标本就永远不会落地——须消费 pendingSeekStart,防 logicalPosition
+      // 钉死旧值(残留会让后续恢复/换档/逃生从旧位置重建,用户可感知回跳)
+      this.pendingSeekStart = undefined;
       return;
     }
-    const t = this.video.currentTime;
-    if (this.isBufferedAt(t)) return;      // 已缓冲，交给原生播放
     // 真正拖到未缓冲区域（无论前后向）→ 结束当前 ffmpeg、从 t 精确 seek 重新转码
     clientLog.info(this.logTag, `拖动 seek 到 ${t}s（缓冲区外，重建流）`);
     this.cb.onStatus?.('精确 seek 到 ' + formatTime(t) + ' …');
@@ -649,13 +808,23 @@ export class PlayerCore {
   };
 
   /**
+   * 逻辑播放位:重建窗口内 video.load() 会把 currentTime 重置为 0,
+   * 此期间发生的数据层失败/配额决策若直接读 currentTime 会拿到被污染的 0,
+   * 导致恢复点/换档位置落到片头(实测:尾部 seek 后流被重建到 0s)。
+   * 以待拨目标 pendingSeekStart 为准,无待拨时才信任 currentTime。
+   */
+  private logicalPosition(): number {
+    return this.pendingSeekStart ?? this.video.currentTime;
+  }
+
+  /**
    * 数据层失败(MSE 拒收/元素错误)的恢复点决策:
    * - 首次失败:从播放头恢复(保住用户收听位置)
    * - 同一位置附近(±2s)反复失败:判定毒区,跳过已缓冲末端续播(有界,不无限循环)
    * MSE 成功接受分片时清零记忆。
    */
   private dataFailResumeAt(): number {
-    const candidate = this.video.currentTime;
+    const candidate = this.logicalPosition();
     const b = this.video.buffered;
     const frontier = b.length > 0 ? b.end(b.length - 1) + 0.1 : candidate + 0.1;
     if (this.lastDataFailResumeAt !== null && Math.abs(candidate - this.lastDataFailResumeAt) < 2) {
@@ -688,22 +857,25 @@ export class PlayerCore {
       this.rebuilding = false; // src 重建窗口结束
       // 重建流时间线对齐:init 数据就绪后拨播放头到 start 位置。
       // 必须在此处(MSE 已接受 init)拨动——load() 会重置 currentTime,
-      // 在此之前拨动会与重置竞态,陈旧 seeking 事件(currentTime=0)被当作用户 seek
+      // 在此之前拨动会与重置竞态。触发的 seeking 事件由 onSeeking 值匹配识别,
+      // 故此处不读清 pendingSeekStart(清理责任在 onSeeking 的消费点)
       const start = this.pendingSeekStart;
-      this.pendingSeekStart = undefined;
       if (start !== undefined && start > 0) {
         try {
-          this.selfSeeking = true;
           this.video.currentTime = start;
-        } catch {
-          this.selfSeeking = false;
-        }
+        } catch { /* 元素未就绪:pendingSeekStart 留存,logicalPosition 语义仍正确 */ }
       }
     });
 
     this.video.addEventListener('canplay', () => {
       this.cb.onLoading?.(false);
       this.cb.onStatus?.('');
+      // 拨头未落地时不消费 autoPlay:此时元素位置还是 0(被 load() 重置),在此 play()
+      // 会在错误位置起播、随后被拨头重置打断(实测尾部 seek 冻结在落点,paused 且无第二次
+      // play)。守卫须同时覆盖 rebuilding:teardown(清 pendingSeekStart)到 sourceopen
+      // (重新置位)的窗口内它短暂为 undefined,而旧媒体翻腾出的 canplay 恰在该窗口触发。
+      // seek 完成后 readyState 重新评估会再次触发 canplay(或由 seeked 处理器补播)
+      if (this.rebuilding || this.pendingSeekStart !== undefined) return;
       if (this.autoPlay) {
         this.autoPlay = false;
         const p = this.video.play();
@@ -712,6 +884,26 @@ export class PlayerCore {
           this.cb.onPlayBlocked?.();
         });
       }
+    });
+
+    this.video.addEventListener('seeked', () => {
+      const t = this.video.currentTime;
+      // 拨头完成(值匹配):消费 pendingSeekStart + 补播。canplay 若在拨头前(位置 0 的
+      // 就绪态)已触发过会被守卫跳过,且 seeked 后 readyState 已是 4 不会再触发 canplay,
+      // 故补播必须挂在此处;与 canplay 消费互斥(autoPlay 标志幂等)
+      if (this.pendingSeekStart !== undefined && Math.abs(t - this.pendingSeekStart) < 0.25) {
+        this.pendingSeekStart = undefined;
+        if (this.autoPlay && !this.destroyed && this.video.paused) {
+          this.autoPlay = false;
+          const p = this.video.play();
+          if (p && p.catch) p.catch(() => this.cb.onPlayBlocked?.());
+        }
+        return;
+      }
+      // 杂散 seeked(位置不匹配,如 load() 复位产生的 @0):不消费不补播。
+      // pendingSeekStart 的残留由 isBufferedAt 分支(buffered 内 seek 取代拨头)与
+      // teardownMediaSource 兜底清理
+      if (this.pendingSeekStart !== undefined) return;
     });
 
     this.video.addEventListener('error', () => {
@@ -725,6 +917,7 @@ export class PlayerCore {
   }
 
   private fail(msg: string): void {
+    this.relieveQuotaPressure('终态');
     clientLog.error(this.logTag, msg);
     this.cb.onLoading?.(false);
     this.cb.onError?.(msg);
