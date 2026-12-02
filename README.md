@@ -216,7 +216,7 @@ window.addEventListener('message', (e) => {
 | `src` | 必需 | 音频地址（`encodeURIComponent` 后传入） |
 | `autoplay` | `1` | 自动播放；宿主 iframe 需带 `allow="autoplay"`（被拦时页面显示「点击起播」覆盖层兜底） |
 | `volume` / `mute` | 缓存 | 同视频页语义 |
-| `highwater` / `lowwater` | 服务端配置 | 同视频页语义 |
+| `highwater` / `lowwater` | `300` / `120` | 读泵水位线（秒），非法组合回退默认。音频默认远大于视频页（45/15）：单文件体积小，整首级缓冲使段内 seek 即时命中、抗网络抖动；长音频领先 5 分钟足够，配额压力由停泵自愈兜底 |
 
 ### 父窗口控制播放
 

@@ -4,15 +4,19 @@
 //   autoplay  1（默认）| 0；宿主 iframe 需带 allow="autoplay"（点击起播覆盖层兜底）
 //   volume    初始音量：0~1（小数）或 1~100（百分数），默认走 localStorage 缓存
 //   mute      1 静音起播，0 显式不静音（默认 0）
-//   highwater/lowwater 读泵水位线覆盖（秒），非法组合回退默认 45/15
+//   highwater/lowwater 读泵水位线覆盖（秒），非法组合回退音频默认 300/120
 import { PlayerCore, type PlayerCoreCallbacks } from './player-core';
 import { mountAudioUI } from './audio-ui';
 import { clientLog } from './logger';
 import { loadVolumeCache } from './volume-persist';
 import './audio.css';
 
-const DEFAULT_HIGH_WATER = 45;
-const DEFAULT_LOW_WATER = 15;
+// 音频默认水位线：远大于视频页(45/15)。依据——音频单文件体积小(flac 高码率约 130KB/s,
+// 300s ≈ 39MB,远低于 MSE 配额),整首/大半首一次缓冲完:段内任意 seek 即时命中不重建流,
+// 网络抖动容忍度高;长音频(有声书等)领先 5 分钟也已足够,配额压力由停泵自愈兜底。
+// 宿主可用 URL 参数逐页覆盖(highwater/lowwater)。
+const DEFAULT_HIGH_WATER = 300;
+const DEFAULT_LOW_WATER = 120;
 
 interface AudioMeta {
   title: string;
